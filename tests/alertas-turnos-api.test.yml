@@ -1,0 +1,94 @@
+rule_files:
+  - ../prometheus/rules/registros.yml
+  - ../prometheus/rules/alertas-turnos-api.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- ApiErrores5xx --------------------------------------------------------
+  # 10 req/s en total; 1 req/s con 500 (10 %). Los /actuator no cuentan.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/api/v1/turnos", status="201"}'
+        values: "0+540x20"
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/api/v1/turnos", status="500"}'
+        values: "0+60x20"
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/actuator/prometheus", status="200"}'
+        values: "0+4x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ApiErrores5xx
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ApiErrores5xx
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: turnos-api
+            exp_annotations:
+              summary: "Turnos API: 10% de respuestas 5xx"
+              description: "Más del 5 % de los pedidos terminan en error del servidor hace más de 5 minutos."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#apierrores5xx
+
+  # Poco tráfico (1 pedido por minuto, la mitad con error): no alerta por el mínimo de 0,1 req/s.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/api/v1/turnos", status="200"}'
+        values: "0+1x20"
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/api/v1/turnos", status="503"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ApiErrores5xx
+        exp_alerts: []
+
+  # Sin ninguna serie 5xx el ratio vale 0 (no "sin datos").
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="turnos-api", uri="/api/v1/servicios", status="200"}'
+        values: "0+60x10"
+    promql_expr_test:
+      - expr: job:http_server_requests_5xx:ratio_rate5m
+        eval_time: 6m
+        exp_samples:
+          - labels: 'job:http_server_requests_5xx:ratio_rate5m{job="turnos-api"}'
+            value: 0
+
+  # --- ApiLatenciaAlta ------------------------------------------------------
+  # Todos los pedidos tardan entre 1 y 2,5 s => p95 ~ 2,4 s.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="0.5"}'
+        values: "0x30"
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="1.0"}'
+        values: "0x30"
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="2.5"}'
+        values: "0+60x30"
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="+Inf"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ApiLatenciaAlta
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ApiLatenciaAlta
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: turnos-api
+            exp_annotations:
+              summary: "Turnos API: p95 de latencia en 2.425s"
+              description: "El 5 % de los pedidos más lentos tarda más de 1 segundo hace más de 10 minutos."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#apilatenciaalta
+
+  # Latencia normal (todo por debajo de 0,5 s) => no alerta.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="0.5"}'
+        values: "0+60x30"
+      - series: 'http_server_requests_seconds_bucket{job="turnos-api", uri="/api/v1/turnos", le="+Inf"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ApiLatenciaAlta
+        exp_alerts: []

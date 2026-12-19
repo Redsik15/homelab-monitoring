@@ -1,0 +1,41 @@
+# Módulos de blackbox-exporter. Cada job de Prometheus elige uno con ?module=...
+modules:
+  # GET HTTP/HTTPS que espera un 2xx. Sobre HTTPS además expone
+  # probe_ssl_earliest_cert_expiry (fecha de vencimiento del certificado).
+  http_2xx:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: true
+      follow_redirects: true
+      fail_if_not_ssl: false
+      headers:
+        User-Agent: homelab-monitoring-blackbox
+      tls_config:
+        insecure_skip_verify: false
+
+  # Igual que http_2xx pero falla si el sitio no está servido por HTTPS.
+  https_2xx:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+      fail_if_not_ssl: true
+      headers:
+        User-Agent: homelab-monitoring-blackbox
+
+  # Solo el handshake TLS (útil para servicios no HTTP: SMTP, IMAP, LDAPS...).
+  tls_connect:
+    prober: tcp
+    timeout: 10s
+    tcp:
+      preferred_ip_protocol: ip4
+      tls: true
+
+  # Ping. Necesita la capability NET_RAW en el contenedor (ver prometheus.yml).
+  icmp:
+    prober: icmp
+    timeout: 5s
+    icmp:
+      preferred_ip_protocol: ip4

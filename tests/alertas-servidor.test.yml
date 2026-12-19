@@ -1,0 +1,195 @@
+# Tests de las alertas del servidor: promtool test rules tests/*.test.yml
+rule_files:
+  - ../prometheus/rules/registros.yml
+  - ../prometheus/rules/alertas-servidor.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- InstanciaCaida -------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="homelab"}'
+        values: "1 1 0 0 0"
+      - series: 'up{job="grafana", instance="grafana:3000"}'
+        values: "1 1 1 1 1"
+    alert_rule_test:
+      # Cae en t=2m; con for: 1m todavía está pendiente en t=2m.
+      - eval_time: 2m
+        alertname: InstanciaCaida
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: InstanciaCaida
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: node
+              instance: homelab
+            exp_annotations:
+              summary: "Target caído: node (homelab)"
+              description: "Prometheus no puede scrapear homelab (job node) hace más de 1 minuto."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#instanciacaida
+
+  # --- CPUAlta ----------------------------------------------------------------
+  # 2 CPUs. Idle sube 6 s por minuto entre las dos => 5 % idle => 95 % de uso.
+  - interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{instance="homelab", cpu="0", mode="idle"}'
+        values: "0+3x30"
+      - series: 'node_cpu_seconds_total{instance="homelab", cpu="1", mode="idle"}'
+        values: "0+3x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CPUAlta
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CPUAlta
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: homelab
+            exp_annotations:
+              summary: "CPU alta en homelab: 95%"
+              description: "El uso de CPU promedio está por encima del 85 % hace más de 10 minutos."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#cpualta
+
+  # CPU normal: 50 % idle => nunca alerta.
+  - interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{instance="homelab", cpu="0", mode="idle"}'
+        values: "0+30x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: CPUAlta
+        exp_alerts: []
+
+  # --- MemoriaAlta ----------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_memory_MemTotal_bytes{instance="homelab"}'
+        values: "16000000000x20"
+      - series: 'node_memory_MemAvailable_bytes{instance="homelab"}'
+        values: "8000000000x2 800000000x18"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MemoriaAlta
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: MemoriaAlta
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: homelab
+            exp_annotations:
+              summary: "Memoria alta en homelab: 95%"
+              description: "Queda menos del 10 % de memoria disponible hace más de 10 minutos."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#memoriaalta
+
+  # --- DiscoCasiLleno (warning y critical) ----------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_size_bytes{instance="homelab", mountpoint="/", fstype="ext4"}'
+        values: "100x20"
+      # 90 % lleno los primeros 10 minutos, después 97 %.
+      - series: 'node_filesystem_avail_bytes{instance="homelab", mountpoint="/", fstype="ext4"}'
+        values: "10x10 3x10"
+      # Los tmpfs se ignoran aunque estén llenos.
+      - series: 'node_filesystem_size_bytes{instance="homelab", mountpoint="/run", fstype="tmpfs"}'
+        values: "100x20"
+      - series: 'node_filesystem_avail_bytes{instance="homelab", mountpoint="/run", fstype="tmpfs"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: DiscoCasiLleno
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: homelab
+              mountpoint: /
+              fstype: ext4
+            exp_annotations:
+              summary: "Disco al 90% en homelab (/)"
+              description: "El sistema de archivos / supera el 85 % de uso."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discocasilleno
+      - eval_time: 17m
+        alertname: DiscoCasiLleno
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: homelab
+              mountpoint: /
+              fstype: ext4
+            exp_annotations:
+              summary: "Disco al 97% en homelab (/)"
+              description: "El sistema de archivos / supera el 85 % de uso."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discocasilleno
+          - exp_labels:
+              severity: critical
+              instance: homelab
+              mountpoint: /
+              fstype: ext4
+            exp_annotations:
+              summary: "Disco al 97% en homelab (/)"
+              description: "El sistema de archivos / supera el 95 % de uso. Riesgo inminente de que los servicios fallen al escribir."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discocasilleno
+
+  # --- DiscoSeLlenaraEn24h --------------------------------------------------
+  # Disco de 1000 GB al 60 % que pierde 1 GB cada 5 minutos (12 GB/h): en 24 h necesitaría 288 GB y quedan 400.
+  # => no alerta. El segundo disco pierde 5 GB cada 5 minutos (60 GB/h): se llena en ~6 h => alerta.
+  - interval: 5m
+    input_series:
+      - series: 'node_filesystem_size_bytes{instance="homelab", mountpoint="/", fstype="xfs"}'
+        values: "1000000000000x120"
+      - series: 'node_filesystem_avail_bytes{instance="homelab", mountpoint="/", fstype="xfs"}'
+        values: "400000000000-1000000000x120"
+      - series: 'node_filesystem_size_bytes{instance="homelab", mountpoint="/datos", fstype="xfs"}'
+        values: "1000000000000x120"
+      - series: 'node_filesystem_avail_bytes{instance="homelab", mountpoint="/datos", fstype="xfs"}'
+        values: "400000000000-5000000000x120"
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: DiscoSeLlenaraEn24h
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: homelab
+              mountpoint: /datos
+              fstype: xfs
+            exp_annotations:
+              summary: "El disco /datos de homelab se llenaría en menos de 24 h"
+              description: "Al ritmo de escritura de las últimas 6 horas, /datos se queda sin espacio en menos de un día."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discosellenaraen24h
+
+  # Disco casi vacío (20 %) que se llena rápido: no alerta por la condición de > 50 %.
+  - interval: 5m
+    input_series:
+      - series: 'node_filesystem_size_bytes{instance="homelab", mountpoint="/", fstype="ext4"}'
+        values: "1000000000000x120"
+      - series: 'node_filesystem_avail_bytes{instance="homelab", mountpoint="/", fstype="ext4"}'
+        values: "800000000000-1000000000x120"
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: DiscoSeLlenaraEn24h
+        exp_alerts: []
+
+  # --- GPUTemperaturaAlta ---------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'nvidia_smi_temperature_gpu{job="gpu", instance="homelab", uuid="GPU-1"}'
+        values: "60x3 90x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GPUTemperaturaAlta
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: GPUTemperaturaAlta
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: gpu
+              instance: homelab
+              uuid: GPU-1
+            exp_annotations:
+              summary: "GPU a 90 °C en homelab"
+              description: "La GPU supera los 85 °C hace más de 5 minutos. Revisar ventilación, polvo y pasta térmica."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#gputemperaturaalta

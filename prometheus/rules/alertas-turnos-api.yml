@@ -1,0 +1,27 @@
+# Alertas de Turnos API (métricas de Micrometer en /actuator/prometheus).
+groups:
+  - name: turnos-api
+    rules:
+      # Con un mínimo de tráfico (0,1 req/s) para no alertar por 1 error sobre 2 pedidos.
+      - alert: ApiErrores5xx
+        expr: |
+          job:http_server_requests_5xx:ratio_rate5m{job="turnos-api"} > 0.05
+          and
+          job:http_server_requests:rate5m{job="turnos-api"} > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Turnos API: {{ $value | humanizePercentage }} de respuestas 5xx"
+          description: "Más del 5 % de los pedidos terminan en error del servidor hace más de 5 minutos."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#apierrores5xx
+
+      - alert: ApiLatenciaAlta
+        expr: job:http_server_requests_latencia:p95_5m{job="turnos-api"} > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Turnos API: p95 de latencia en {{ $value | humanizeDuration }}"
+          description: "El 5 % de los pedidos más lentos tarda más de 1 segundo hace más de 10 minutos."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#apilatenciaalta

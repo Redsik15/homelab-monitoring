@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROM_IMAGE: prom/prometheus:v3.17.0
+  AM_IMAGE: prom/alertmanager:v0.35.1
+
+jobs:
+  lint:
+    name: Validar configuración
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: yamllint
+        run: pipx run --spec yamllint==1.38.0 yamllint --strict .
+
+      - name: shellcheck
+        run: docker run --rm -v "$PWD":/mnt:ro koalaman/shellcheck:v0.11.0 scripts/*.sh
+
+      - name: promtool check config
+        run: >
+          docker run --rm -v "$PWD/prometheus":/etc/prometheus:ro --entrypoint promtool "$PROM_IMAGE"
+          check config /etc/prometheus/prometheus.yml
+
+      - name: promtool test rules (tests unitarios de alertas)
+        run: >
+          docker run --rm -v "$PWD":/w:ro -w /w --entrypoint promtool "$PROM_IMAGE"
+          test rules tests/alertas-servidor.test.yml tests/alertas-contenedores.test.yml
+          tests/alertas-disponibilidad.test.yml tests/alertas-turnos-api.test.yml
+
+      - name: amtool check-config
+        run: >
+          docker run --rm -v "$PWD/alertmanager":/etc/alertmanager:ro --entrypoint amtool "$AM_IMAGE"
+          check-config /etc/alertmanager/alertmanager.yml
+
+      - name: Dashboards JSON válidos
+        run: |
+          for f in grafana/dashboards/*.json; do
+            jq -e '.uid and .title and (.panels | length > 0)' "$f" > /dev/null || { echo "::error file=$f::JSON inválido"; exit 1; }
+          done
+          # Los uid tienen que ser únicos (se usan en los links y en el smoke test).
+          test "$(jq -r .uid grafana/dashboards/*.json | sort | uniq -d | wc -l)" -eq 0
+
+      - name: docker compose config
+        run: docker compose --env-file .env.example --profile app --profile carga --profile gpu config -q
+
+  smoke:
+    name: Smoke test del stack
+    runs-on: ubuntu-24.04
+    needs: lint
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Preparar .env
+        run: cp .env.example .env
+
+      - name: Levantar el stack de monitoreo
+        run: docker compose up -d --build --wait --wait-timeout 300
+
+      - name: Smoke test
+        run: SMOKE_TIMEOUT=240 ./scripts/smoke-test.sh
+
+      - name: Alerta de prueba (Alertmanager -> alert-logger)
+        run: ./scripts/alerta-prueba.sh
+
+      - name: Logs si algo falló
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=100
+
+      - name: Bajar el stack
+        if: always()
+        run: docker compose down -v

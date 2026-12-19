@@ -1,0 +1,57 @@
+rule_files:
+  - ../prometheus/rules/alertas-disponibilidad.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- SitioCaido -----------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="blackbox-externo", instance="https://example.org/", alcance="externo"}'
+        values: "1 1 0 0 0 0 1"
+      - series: 'probe_success{job="blackbox-interno", instance="http://grafana:3000/api/health", alcance="interno"}'
+        values: "1x6"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SitioCaido
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SitioCaido
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: blackbox-externo
+              instance: https://example.org/
+              alcance: externo
+            exp_annotations:
+              summary: "https://example.org/ no responde"
+              description: "La sonda HTTP a https://example.org/ (externo) falla hace más de 2 minutos."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#sitiocaido
+      # Se recupera en t=6m.
+      - eval_time: 6m
+        alertname: SitioCaido
+        exp_alerts: []
+
+  # --- CertificadoPorVencer -------------------------------------------------
+  # En t=0, time() = 0: un vencimiento en 864000 s son 10 días; otro en 90 días.
+  - interval: 1m
+    input_series:
+      - series: 'probe_ssl_earliest_cert_expiry{job="blackbox-externo", instance="https://por-vencer.example/"}'
+        values: "864000x120"
+      - series: 'probe_ssl_earliest_cert_expiry{job="blackbox-externo", instance="https://al-dia.example/"}'
+        values: "7776000x120"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CertificadoPorVencer
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: CertificadoPorVencer
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: blackbox-externo
+              instance: https://por-vencer.example/
+            exp_annotations:
+              summary: "El certificado TLS de https://por-vencer.example/ vence en 10 días"
+              description: "Quedan menos de 14 días para que venza el certificado. Verificar la renovación automática (certbot / GitHub Pages)."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#certificadoporvencer

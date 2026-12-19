@@ -1,0 +1,86 @@
+// Grafana Alloy: recolecta los logs de todos los contenedores de Docker y los envía a Loki.
+// Docs: https://grafana.com/docs/alloy/latest/
+
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+// 1. Descubrimiento: lista los contenedores a través del socket de Docker (montado en solo lectura).
+discovery.docker "contenedores" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+}
+
+// 2. Etiquetas: pocas y de baja cardinalidad (contenedor, servicio de compose, proyecto).
+discovery.relabel "contenedores" {
+  targets = discovery.docker.contenedores.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "servicio"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "proyecto"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+// 3. Lectura de los logs vía API de Docker (no hace falta montar /var/lib/docker/containers).
+loki.source.docker "contenedores" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.contenedores.output
+  relabel_rules    = discovery.relabel.contenedores.rules
+  forward_to       = [loki.process.contenedores.receiver]
+  refresh_interval = "15s"
+}
+
+// 4. Procesamiento: si la línea es JSON, extrae el nivel como etiqueta "level".
+//    Turnos API loguea en formato ECS ({"log": {"level": "INFO"}}); alert-logger y el generador usan "level".
+loki.process "contenedores" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.match {
+    selector = "{servicio=\"turnos-api\"}"
+
+    stage.json {
+      expressions = { level = "log.level" }
+    }
+  }
+
+  stage.match {
+    selector = "{servicio=~\"alert-logger|loadgen\"}"
+
+    stage.json {
+      expressions = { level = "level" }
+    }
+  }
+
+  // Normaliza a minúsculas (INFO -> info) para que Grafana coloree por nivel.
+  stage.template {
+    source   = "level"
+    template = "{{ ToLower .Value }}"
+  }
+
+  stage.labels {
+    values = { level = "" }
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

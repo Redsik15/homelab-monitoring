@@ -1,0 +1,44 @@
+# Reglas de registro (recording rules): precalculan expresiones que usan varias alertas y
+# dashboards. Convención de nombres: nivel:métrica:operaciones.
+groups:
+  - name: registros-servidor
+    rules:
+      - record: instance:node_cpu_utilizacion:ratio
+        expr: 1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))
+
+      - record: instance:node_memoria_utilizacion:ratio
+        expr: 1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)
+
+      # Uso por sistema de archivos "real" (sin tmpfs, overlays de Docker, etc.).
+      - record: instance:node_filesystem_utilizacion:ratio
+        expr: |
+          1 - (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|autofs|fuse.lxcfs|devtmpfs"}
+            /
+            node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|autofs|fuse.lxcfs|devtmpfs"}
+          )
+
+  - name: registros-http
+    rules:
+      # Pedidos por segundo, sin contar los scrapes ni health checks (/actuator/**).
+      - record: job:http_server_requests:rate5m
+        expr: sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+
+      # Proporción de respuestas 5xx. El "or ... * 0" devuelve 0 (y no "sin datos")
+      # cuando todavía no existe ninguna serie con status 5xx.
+      - record: job:http_server_requests_5xx:ratio_rate5m
+        expr: |
+          (
+            sum by (job) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[5m]))
+            or
+            sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) * 0
+          )
+          /
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+
+      # Latencia p95 a partir de los buckets del histograma de Micrometer.
+      - record: job:http_server_requests_latencia:p95_5m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (rate(http_server_requests_seconds_bucket{uri!~"/actuator.*"}[5m]))
+          )

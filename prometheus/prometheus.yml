@@ -1,0 +1,171 @@
+# Configuración de Prometheus.
+# Retención: se define por flags en docker-compose.yml (PROMETHEUS_RETENTION_TIME / _SIZE).
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    entorno: homelab
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # ---------------------------------------------------------------------------
+  # El propio stack de monitoreo
+  # ---------------------------------------------------------------------------
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]
+
+  - job_name: blackbox
+    static_configs:
+      - targets: ["blackbox:9115"]
+
+  - job_name: alert-logger
+    static_configs:
+      - targets: ["alert-logger:9095"]
+
+  # ---------------------------------------------------------------------------
+  # Servidor y contenedores
+  # ---------------------------------------------------------------------------
+  - job_name: node
+    static_configs:
+      # node-exporter corre con network_mode: host (ver docker-compose.yml).
+      - targets: ["host.docker.internal:9100"]
+    relabel_configs:
+      # Nombre legible y estable para el servidor (en vez de host.docker.internal:9100).
+      - target_label: instance
+        replacement: homelab
+
+  - job_name: cadvisor
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    metric_relabel_configs:
+      # Solo interesan los contenedores con nombre (descarta cgroups del sistema).
+      - source_labels: [__name__, name]
+        regex: "container_.+;"
+        action: drop
+
+  # ---------------------------------------------------------------------------
+  # Aplicaciones
+  # ---------------------------------------------------------------------------
+  # Turnos API (perfil "app"). Se descubre por DNS de Docker: si el contenedor no existe,
+  # no hay target (en vez de un target caído permanente que dispare InstanciaCaida).
+  - job_name: turnos-api
+    metrics_path: /actuator/prometheus
+    dns_sd_configs:
+      - names: ["turnos-api"]
+        type: A
+        port: 8080
+        refresh_interval: 30s
+    relabel_configs:
+      - target_label: instance
+        replacement: turnos-api
+
+  # GPU NVIDIA (perfil "gpu"). Mismo truco: sin el perfil no hay target.
+  - job_name: gpu
+    dns_sd_configs:
+      - names: ["gpu-exporter"]
+        type: A
+        port: 9835
+        refresh_interval: 30s
+    relabel_configs:
+      - target_label: instance
+        replacement: homelab
+
+  # ---------------------------------------------------------------------------
+  # Sondas de disponibilidad (blackbox-exporter)
+  # ---------------------------------------------------------------------------
+  # Sitios públicos: además de "¿responde?", miden latencia y días hasta que vence el certificado TLS.
+  - job_name: blackbox-externo
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    scrape_interval: 60s
+    static_configs:
+      - targets:
+          - https://redsik15.github.io/giulianocrottis-portfolio/
+          - https://github.com/Redsik15
+        labels:
+          alcance: externo
+    relabel_configs: &blackbox_relabel
+      # El target real pasa como parámetro ?target=... y Prometheus le pega al exporter.
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # Endpoints de salud de los servicios internos (red de Docker).
+  - job_name: blackbox-interno
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://prometheus:9090/-/healthy
+          - http://alertmanager:9093/-/healthy
+          - http://grafana:3000/api/health
+          - http://loki:3100/ready
+        labels:
+          alcance: interno
+    relabel_configs: *blackbox_relabel
+
+  # Health de Turnos API, solo si el perfil "app" está levantado (mismo truco de DNS).
+  - job_name: blackbox-turnos-api
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    dns_sd_configs:
+      - names: ["turnos-api"]
+        type: A
+        port: 8080
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "(.+)"
+        replacement: "http://${1}/actuator/health"
+        target_label: __param_target
+      - target_label: instance
+        replacement: http://turnos-api:8080/actuator/health
+      - target_label: alcance
+        replacement: interno
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # Ejemplo: ping ICMP a un equipo de la LAN (router, NAS...). Requiere agregarle
+  # `cap_add: [NET_RAW]` al servicio blackbox en docker-compose.yml.
+  # - job_name: blackbox-icmp
+  #   metrics_path: /probe
+  #   params:
+  #     module: [icmp]
+  #   static_configs:
+  #     - targets: ["192.168.1.1"]
+  #       labels:
+  #         alcance: lan
+  #   relabel_configs: *blackbox_relabel

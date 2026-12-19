@@ -1,0 +1,15 @@
+# Alertas de contenedores (cAdvisor).
+groups:
+  - name: contenedores
+    rules:
+      # cAdvisor no expone un contador de reinicios, pero container_start_time_seconds
+      # cambia cada vez que el contenedor arranca de nuevo.
+      - alert: ContenedorReiniciando
+        expr: changes(container_start_time_seconds{name!=""}[15m]) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "El contenedor {{ $labels.name }} se reinició {{ $value }} veces en 15 minutos"
+          description: "Posible crash loop: revisar `docker logs {{ $labels.name }}` y el panel de logs en Grafana."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#contenedorreiniciando

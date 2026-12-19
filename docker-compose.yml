@@ -1,0 +1,438 @@
+# Stack de monitoreo para un servidor casero (homelab).
+#
+#   docker compose up -d                    -> stack de monitoreo
+#   docker compose --profile app up -d      -> + Turnos API y su PostgreSQL
+#   docker compose --profile app --profile carga up -d   -> + generador de carga
+#
+# Todas las imágenes están fijadas a una versión concreta: una actualización es un cambio
+# explícito (y revisable) en este archivo, nunca una sorpresa en un `docker compose pull`.
+
+name: homelab-monitoring
+
+# ---------------------------------------------------------------------------
+# Bloques reutilizables (anchors de YAML)
+# ---------------------------------------------------------------------------
+x-logging: &logging
+  # Rotación de logs de Docker: sin esto, /var/lib/docker/containers crece sin límite.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-base: &base
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - monitoring
+
+services:
+  # -------------------------------------------------------------------------
+  # Métricas
+  # -------------------------------------------------------------------------
+  prometheus:
+    container_name: prometheus
+    <<: *base
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-5GB}
+      # Permite recargar la config con POST /-/reload (el puerto solo escucha en 127.0.0.1).
+      - --web.enable-lifecycle
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    extra_hosts:
+      # node-exporter corre en la red del host; Prometheus lo alcanza por el gateway de Docker.
+      - host.docker.internal:host-gateway
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  alertmanager:
+    container_name: alertmanager
+    <<: *base
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # Una sola instancia: sin clustering (no abre el puerto de gossip 9094).
+      - --cluster.listen-address=
+      - --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/templates:/etc/alertmanager/templates:ro
+      # Para Telegram: descomentar y crear el archivo (ver docs/alertas.md). Nunca commitearlo.
+      # - ./alertmanager/secrets:/etc/alertmanager/secrets:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 96M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9093/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  node-exporter:
+    container_name: node-exporter
+    image: prom/node-exporter:v1.13.1
+    restart: unless-stopped
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    # Red y PID del host: así las métricas de red y procesos son las del servidor y no las del contenedor.
+    network_mode: host
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=${NODE_EXPORTER_LISTEN:-:9100}
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|var/lib/docker/.+|var/lib/containers/.+)($|/)
+      - --collector.netclass.ignored-devices=^(veth.*|br-.*|docker.*)$$
+      - --collector.netdev.device-exclude=^(veth.*|br-.*|docker.*|lo)$$
+    volumes:
+      - /:/host:ro,rslave
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9100/metrics"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  cadvisor:
+    container_name: cadvisor
+    <<: *base
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=15s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.service,com.docker.compose.project
+      # Solo las familias de métricas que usan los dashboards y alertas (menos cardinalidad).
+      - --enable_metrics=cpu,memory,network,diskIO,oom_event
+    # cAdvisor necesita leer cgroups y el estado de Docker del host. Es el único servicio privilegiado
+    # del stack; no publica puertos y solo es accesible desde la red interna.
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 192M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  blackbox:
+    container_name: blackbox
+    <<: *base
+    image: prom/blackbox-exporter:v0.30.0
+    command:
+      - --config.file=/etc/blackbox/blackbox.yml
+    volumes:
+      - ./blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    ports:
+      - "127.0.0.1:${BLACKBOX_PORT:-9115}:9115"
+    read_only: true
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9115/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # -------------------------------------------------------------------------
+  # Alertas
+  # -------------------------------------------------------------------------
+  alert-logger:
+    container_name: alert-logger
+    <<: *base
+    build: ./alert-logger
+    image: homelab/alert-logger:1.0.0
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: 64M
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9095/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # -------------------------------------------------------------------------
+  # Logs
+  # -------------------------------------------------------------------------
+  loki:
+    container_name: loki
+    <<: *base
+    image: grafana/loki:3.7.11
+    command:
+      - -config.file=/etc/loki/loki.yml
+      - -config.expand-env=true
+    environment:
+      LOKI_RETENTION_PERIOD: ${LOKI_RETENTION_PERIOD:-168h}
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3100}:3100"
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384M
+    # La imagen de Loki no trae shell ni wget: su salud la verifican Prometheus (job "loki"),
+    # el probe de blackbox a /ready y el smoke test.
+
+  alloy:
+    container_name: alloy
+    <<: *base
+    image: grafana/alloy:v1.23.0
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # Solo lectura: Alloy lista contenedores y lee sus logs, no los controla.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      - loki
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 192M
+    healthcheck:
+      # La imagen no trae wget/curl; bash alcanza para un GET por /dev/tcp.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/12345 && printf 'GET /-/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # -------------------------------------------------------------------------
+  # Visualización
+  # -------------------------------------------------------------------------
+  grafana:
+    container_name: grafana
+    <<: *base
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Definí GRAFANA_ADMIN_PASSWORD en .env (ver .env.example)}
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-http://localhost:3000}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/servidor.json
+      GF_LOG_MODE: console
+      GF_DATE_FORMATS_DEFAULT_TIMEZONE: ${GRAFANA_TIMEZONE:-America/Montevideo}
+      GF_USERS_DEFAULT_LANGUAGE: es-ES
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      # Por defecto solo en localhost: en un servidor real se publica detrás de Nginx con TLS
+      # (docs/despliegue-rocky-linux.md). GRAFANA_BIND=0.0.0.0 lo expone en la LAN.
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+      alertmanager:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 640M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # -------------------------------------------------------------------------
+  # Aplicación de ejemplo (perfil "app"): Turnos API + PostgreSQL 16
+  # -------------------------------------------------------------------------
+  turnos-db:
+    container_name: turnos-db
+    <<: *base
+    profiles: [app]
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_DB: turnos
+      POSTGRES_USER: turnos
+      POSTGRES_PASSWORD: ${TURNOS_DB_PASSWORD:?Definí TURNOS_DB_PASSWORD en .env (ver .env.example)}
+    volumes:
+      - turnos-db-data:/var/lib/postgresql/data
+    tmpfs:
+      - /var/run/postgresql
+      - /tmp
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U turnos -d turnos"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  turnos-api:
+    container_name: turnos-api
+    <<: *base
+    profiles: [app]
+    build:
+      # Se construye directo desde GitHub con el Dockerfile multi-stage del propio repo.
+      context: https://github.com/Redsik15/turnos-api.git#main
+    image: homelab/turnos-api:main
+    depends_on:
+      turnos-db:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://turnos-db:5432/turnos
+      DB_USERNAME: turnos
+      DB_PASSWORD: ${TURNOS_DB_PASSWORD}
+      JWT_SECRET: ${TURNOS_JWT_SECRET:?Definí TURNOS_JWT_SECRET en .env (ver .env.example)}
+      ADMIN_EMAIL: admin@turnos.local
+      ADMIN_PASSWORD: ${TURNOS_ADMIN_PASSWORD:?Definí TURNOS_ADMIN_PASSWORD en .env (ver .env.example)}
+      # "demo" carga datos de ejemplo (servicios, profesionales y el cliente que usa el generador de carga).
+      SPRING_PROFILES_ACTIVE: ${TURNOS_SPRING_PROFILES:-demo}
+      # Logs en JSON (ECS): Alloy extrae el nivel y Loki los indexa por servicio.
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    ports:
+      - "127.0.0.1:${TURNOS_API_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 640M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health/readiness > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 60s
+
+  # Generador de carga (perfil "carga"): simula clientes para que los dashboards tengan datos.
+  loadgen:
+    container_name: loadgen
+    <<: *base
+    profiles: [carga]
+    build: ./loadgen
+    image: homelab/loadgen:1.0.0
+    environment:
+      API_URL: http://turnos-api:8080
+      LOADGEN_EMAIL: ${LOADGEN_EMAIL:-cliente@turnos.local}
+      LOADGEN_PASSWORD: ${LOADGEN_PASSWORD:-cliente123}
+      LOADGEN_RPS: ${LOADGEN_RPS:-4}
+    # Sin depends_on: así el perfil "carga" se puede manejar por separado. El generador reintenta
+    # el login hasta que la API responde.
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
+  # -------------------------------------------------------------------------
+  # GPU NVIDIA (perfil "gpu", opcional)
+  # -------------------------------------------------------------------------
+  # Requiere el driver de NVIDIA y nvidia-container-toolkit en el host (ver docs/despliegue-rocky-linux.md).
+  # Se usa nvidia_gpu_exporter y no dcgm-exporter porque DCGM no soporta GeForce de consumo (ej. GT 1030).
+  gpu-exporter:
+    <<: *base
+    container_name: gpu-exporter
+    profiles: [gpu]
+    image: utkuozdemir/nvidia_gpu_exporter:2.2.0
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, utility]
+
+networks:
+  monitoring:
+    name: homelab-monitoring
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  alloy-data:
+  grafana-data:
+  turnos-db-data:

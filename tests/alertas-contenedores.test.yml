@@ -1,0 +1,30 @@
+rule_files:
+  - ../prometheus/rules/alertas-contenedores.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Arranca de nuevo cada 3 minutos (crash loop).
+      - series: 'container_start_time_seconds{name="turnos-api", instance="cadvisor:8080", job="cadvisor"}'
+        values: "100 100 100 280 280 280 460 460 460 640 640 640 820 820 820"
+      # Estable.
+      - series: 'container_start_time_seconds{name="grafana", instance="cadvisor:8080", job="cadvisor"}'
+        values: "50x15"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ContenedorReiniciando
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ContenedorReiniciando
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              name: turnos-api
+              instance: cadvisor:8080
+              job: cadvisor
+            exp_annotations:
+              summary: "El contenedor turnos-api se reinició 4 veces en 15 minutos"
+              description: "Posible crash loop: revisar `docker logs turnos-api` y el panel de logs en Grafana."
+              runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#contenedorreiniciando

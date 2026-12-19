@@ -1,0 +1,78 @@
+# Configuración de Alertmanager.
+# Alertmanager no expande variables de entorno: los secretos (token de Telegram) se leen de
+# archivos montados en /etc/alertmanager/secrets (ver docs/alertas.md).
+
+global:
+  resolve_timeout: 5m
+
+templates:
+  - /etc/alertmanager/templates/*.tmpl
+
+route:
+  receiver: alert-logger
+  # Una notificación por alerta y por instancia afectada.
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Críticas: se avisan rápido y se repiten cada hora mientras sigan activas.
+    - matchers:
+        - severity = "critical"
+      receiver: alert-logger
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: false
+      # Para Telegram, cambiar el receiver por "telegram" (o agregar una ruta con continue: true).
+
+    # Warnings: agrupadas y con menos insistencia.
+    - matchers:
+        - severity = "warning"
+      receiver: alert-logger
+      group_wait: 1m
+      repeat_interval: 12h
+
+inhibit_rules:
+  # Si hay una crítica activa, se silencia el warning de la misma alerta e instancia
+  # (ej.: DiscoCasiLleno al 97 % no avisa dos veces).
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
+    equal: [alertname, instance]
+
+  # Si un target está caído, el resto de sus alertas son ruido (falta de datos, no síntomas reales).
+  - source_matchers:
+      - alertname = "InstanciaCaida"
+    target_matchers:
+      - alertname != "InstanciaCaida"
+    equal: [instance]
+
+  # Si el sitio no responde, no tiene sentido avisar además por su certificado.
+  - source_matchers:
+      - alertname = "SitioCaido"
+    target_matchers:
+      - alertname = "CertificadoPorVencer"
+    equal: [instance]
+
+receivers:
+  # Servicio incluido en el stack que registra cada notificación en sus logs (JSON),
+  # visibles con `docker compose logs alert-logger` y en Grafana (Loki).
+  - name: alert-logger
+    webhook_configs:
+      - url: http://alert-logger:9095/alertas
+        send_resolved: true
+        max_alerts: 50
+
+  # Telegram (opcional). Pasos en docs/alertas.md:
+  #   1. Crear el bot con @BotFather y guardar el token en alertmanager/secrets/telegram_token
+  #      (el directorio está en .gitignore; permisos 600).
+  #   2. Descomentar el volumen de secrets en docker-compose.yml.
+  #   3. Descomentar este receiver, poner el chat_id y usarlo en una ruta.
+  # - name: telegram
+  #   telegram_configs:
+  #     - bot_token_file: /etc/alertmanager/secrets/telegram_token
+  #       chat_id: 123456789
+  #       parse_mode: HTML
+  #       message: '{{ template "telegram.mensaje" . }}'
+  #       send_resolved: true

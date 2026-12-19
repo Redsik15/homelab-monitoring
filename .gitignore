@@ -1,0 +1,18 @@
+# Secretos
+.env
+alertmanager/secrets/
+
+# Overrides locales de Docker Compose (pruebas, hacks de la máquina de cada uno)
+docker-compose.override.yml
+compose.override.yml
+*.local.yml
+local/
+
+# Varios
+*.log
+.DS_Store
+.idea/
+.vscode/
+node_modules/
+__pycache__/
+backups/

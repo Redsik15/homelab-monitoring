@@ -1,0 +1,83 @@
+# Alertas del servidor (node-exporter) y de los targets de Prometheus.
+# El runbook de cada alerta está en docs/alertas.md.
+groups:
+  - name: servidor
+    rules:
+      - alert: InstanciaCaida
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Target caído: {{ $labels.job }} ({{ $labels.instance }})"
+          description: "Prometheus no puede scrapear {{ $labels.instance }} (job {{ $labels.job }}) hace más de 1 minuto."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#instanciacaida
+
+      - alert: CPUAlta
+        expr: instance:node_cpu_utilizacion:ratio > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU alta en {{ $labels.instance }}: {{ $value | humanizePercentage }}"
+          description: "El uso de CPU promedio está por encima del 85 % hace más de 10 minutos."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#cpualta
+
+      - alert: MemoriaAlta
+        expr: instance:node_memoria_utilizacion:ratio > 0.90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memoria alta en {{ $labels.instance }}: {{ $value | humanizePercentage }}"
+          description: "Queda menos del 10 % de memoria disponible hace más de 10 minutos."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#memoriaalta
+
+      # Dos umbrales con el mismo nombre: Alertmanager inhibe el warning cuando el critical está activo.
+      - alert: DiscoCasiLleno
+        expr: instance:node_filesystem_utilizacion:ratio > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disco al {{ $value | humanizePercentage }} en {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "El sistema de archivos {{ $labels.mountpoint }} supera el 85 % de uso."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discocasilleno
+
+      - alert: DiscoCasiLleno
+        expr: instance:node_filesystem_utilizacion:ratio > 0.95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disco al {{ $value | humanizePercentage }} en {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "El sistema de archivos {{ $labels.mountpoint }} supera el 95 % de uso. Riesgo inminente de que los servicios fallen al escribir."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discocasilleno
+
+      # Proyección lineal con las últimas 6 h. Se exige > 50 % de uso para no alertar
+      # por una descarga grande en un disco casi vacío.
+      - alert: DiscoSeLlenaraEn24h
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|autofs|fuse.lxcfs|devtmpfs"}[6h], 24 * 3600) < 0
+          and
+          instance:node_filesystem_utilizacion:ratio > 0.5
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "El disco {{ $labels.mountpoint }} de {{ $labels.instance }} se llenaría en menos de 24 h"
+          description: "Al ritmo de escritura de las últimas 6 horas, {{ $labels.mountpoint }} se queda sin espacio en menos de un día."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#discosellenaraen24h
+
+  # Solo tiene datos con el perfil "gpu" levantado (nvidia_gpu_exporter).
+  - name: gpu
+    rules:
+      - alert: GPUTemperaturaAlta
+        expr: nvidia_smi_temperature_gpu > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU a {{ $value }} °C en {{ $labels.instance }}"
+          description: "La GPU supera los 85 °C hace más de 5 minutos. Revisar ventilación, polvo y pasta térmica."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#gputemperaturaalta

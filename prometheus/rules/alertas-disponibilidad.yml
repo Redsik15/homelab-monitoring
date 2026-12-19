@@ -1,0 +1,23 @@
+# Alertas de disponibilidad (blackbox-exporter).
+groups:
+  - name: disponibilidad
+    rules:
+      - alert: SitioCaido
+        expr: probe_success == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} no responde"
+          description: "La sonda HTTP a {{ $labels.instance }} ({{ $labels.alcance }}) falla hace más de 2 minutos."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#sitiocaido
+
+      - alert: CertificadoPorVencer
+        expr: (probe_ssl_earliest_cert_expiry - time()) / 86400 < 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "El certificado TLS de {{ $labels.instance }} vence en {{ $value | printf \"%.0f\" }} días"
+          description: "Quedan menos de 14 días para que venza el certificado. Verificar la renovación automática (certbot / GitHub Pages)."
+          runbook_url: https://github.com/Redsik15/homelab-monitoring/blob/main/docs/alertas.md#certificadoporvencer
